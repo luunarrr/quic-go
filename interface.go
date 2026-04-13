@@ -233,6 +233,22 @@ type Config struct {
 	// Client side only; it has no effect on a listener. Because it pins the
 	// values above, settings that conflict with Chrome's are ignored.
 	ChromeParrot bool
+	// InitialDestConnectionID, if set, is used as the initial destination connection ID
+	// when dialing a new connection, instead of a randomly generated one.
+	InitialDestConnectionID []byte
+	// PinHandshakeAddress makes a server connection drop each Initial packet that does not
+	// come from the remote address of the connection, which is the source of the Initial
+	// packet that opened it. Without it, a connection processes an Initial packet from any
+	// address. The keys of Initial packets are not secret: they derive from the destination
+	// connection ID of the client's first packet. A host that has seen that packet can thus
+	// send an Initial packet of its own into the handshake, with handshake data or with a
+	// CONNECTION_CLOSE frame. With this option, it must send from the client's address and
+	// port to do that.
+	// A client must not change its address before the handshake is confirmed (RFC 9000,
+	// section 9). If its address changes all the same, as when a NAT gives it a new port,
+	// the Initial packets that it sends from the new address are dropped.
+	// It has no effect for clients.
+	PinHandshakeAddress bool
 }
 
 // ClientInfo contains information about an incoming connection attempt.

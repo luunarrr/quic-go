@@ -128,6 +128,7 @@ type baseServer struct {
 	handshakingCount        sync.WaitGroup
 
 	verifySourceAddress func(net.Addr) bool
+	acceptInitial       func(protocol.ConnectionID) bool
 
 	connQueue chan *Conn
 
@@ -264,6 +265,7 @@ func newServer(
 	tokenGeneratorKey TokenGeneratorKey,
 	maxTokenAge time.Duration,
 	verifySourceAddress func(net.Addr) bool,
+	acceptInitial func(protocol.ConnectionID) bool,
 	disableVersionNegotiation bool,
 	acceptEarly bool,
 ) *baseServer {
@@ -276,6 +278,7 @@ func newServer(
 		tokenGenerator:            handshake.NewTokenGenerator(tokenGeneratorKey),
 		maxTokenAge:               maxTokenAge,
 		verifySourceAddress:       verifySourceAddress,
+		acceptInitial:             acceptInitial,
 		connIDGenerator:           connIDGenerator,
 		statelessResetter:         statelessResetter,
 		connQueue:                 make(chan *Conn, protocol.MaxAcceptQueueSize),
@@ -717,6 +720,22 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 	// That's ok since it's not the hot path (it's only taken by some Initial and 0-RTT packets).
 	if handler, ok := s.tr.Get(hdr.DestConnectionID); ok {
 		handler.handlePacket(p)
+		return nil
+	}
+
+	if s.acceptInitial != nil && !s.acceptInitial(hdr.DestConnectionID) {
+		if s.qlogger != nil {
+			s.qlogger.RecordEvent(qlog.PacketDropped{
+				Header: qlog.PacketHeader{
+					PacketType:   qlog.PacketTypeInitial,
+					PacketNumber: protocol.InvalidPacketNumber,
+					Version:      hdr.Version,
+				},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
+				Trigger: qlog.PacketDropUnknownConnectionID,
+			})
+		}
+		p.buffer.Release()
 		return nil
 	}
 

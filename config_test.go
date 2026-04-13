@@ -131,6 +131,8 @@ func configWithNonZeroNonFunctionFields(t *testing.T, chromeParrot bool) *Config
 			f.Set(reflect.ValueOf(int64(1200)))
 		case "DisablePathManager":
 			f.Set(reflect.ValueOf(true))
+		case "InitialDestConnectionID":
+			f.Set(reflect.ValueOf([]byte{1, 2, 3, 4, 5, 6, 7, 8}))
 		case "DisableVersionNegotiationPackets":
 			f.Set(reflect.ValueOf(true))
 		case "InitialPacketSize":
@@ -145,6 +147,8 @@ func configWithNonZeroNonFunctionFields(t *testing.T, chromeParrot bool) *Config
 			f.Set(reflect.ValueOf(CongestionControlPrague))
 		case "ChromeParrot":
 			f.Set(reflect.ValueOf(chromeParrot))
+		case "PinHandshakeAddress":
+			f.Set(reflect.ValueOf(true))
 		default:
 			t.Fatalf("all fields must be accounted for, but saw unknown field %q", fn)
 		}

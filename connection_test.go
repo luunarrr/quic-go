@@ -640,6 +640,147 @@ func TestConnectionServerInvalidPackets(t *testing.T) {
 	})
 }
 
+func TestConnectionPinHandshakeAddress(t *testing.T) {
+	otherPort := &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 4322}
+	otherIP := &net.UDPAddr{IP: net.IPv4(1, 2, 3, 5), Port: 4321}
+	pinned := &Config{DisablePathMTUDiscovery: true, PinHandshakeAddress: true}
+	initialHeader := func(tc *testConnection) *wire.ExtendedHeader {
+		return &wire.ExtendedHeader{
+			Header: wire.Header{
+				Type:             protocol.PacketTypeInitial,
+				DestConnectionID: tc.srcConnID,
+				Version:          protocol.Version1,
+				Length:           protocol.MinInitialPacketSize,
+			},
+			PacketNumberLen: protocol.PacketNumberLen1,
+		}
+	}
+	initialPayload := make([]byte, protocol.MinInitialPacketSize-1)
+	droppedInitial := func(tc *testConnection, size int) []qlogwriter.Event {
+		return []qlogwriter.Event{
+			qlog.PacketDropped{
+				Header: qlog.PacketHeader{
+					PacketType:       qlog.PacketTypeInitial,
+					DestConnectionID: tc.srcConnID,
+					SrcConnectionID:  protocol.ZeroLengthConnectionID,
+					PacketNumber:     protocol.InvalidPacketNumber,
+				},
+				Raw:                     qlog.RawInfo{Length: size, PayloadLength: qlog.OmitLength},
+				DatagramPayloadChecksum: 42,
+				Trigger:                 qlog.PacketDropUnexpectedPacket,
+			},
+		}
+	}
+
+	for _, from := range []*net.UDPAddr{otherPort, otherIP} {
+		t.Run("Initial from "+from.String(), func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			var eventRecorder events.Recorder
+			tc := newServerTestConnection(t,
+				mockCtrl,
+				pinned,
+				false,
+				connectionOptTracer(&eventRecorder),
+				connectionOptUnpacker(NewMockUnpacker(mockCtrl)),
+			)
+			require.False(t, addrsEqual(from, tc.remoteAddr))
+
+			p := getLongHeaderPacket(t, from, initialHeader(tc), initialPayload)
+			wasProcessed, err := tc.conn.handleOnePacket(p, 42, activePathID)
+			require.NoError(t, err)
+			require.False(t, wasProcessed)
+			require.Equal(t, droppedInitial(tc, int(p.Size())), eventRecorder.Events(qlog.PacketDropped{}))
+		})
+	}
+
+	t.Run("Initial after a Handshake packet in a datagram from another address", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		var eventRecorder events.Recorder
+		unpacker := NewMockUnpacker(mockCtrl)
+		tc := newServerTestConnection(t,
+			mockCtrl,
+			pinned,
+			false,
+			connectionOptTracer(&eventRecorder),
+			connectionOptUnpacker(unpacker),
+		)
+
+		p := getLongHeaderPacket(t,
+			otherPort,
+			&wire.ExtendedHeader{
+				Header: wire.Header{
+					Type:             protocol.PacketTypeHandshake,
+					DestConnectionID: tc.srcConnID,
+					Version:          protocol.Version1,
+					Length:           1,
+				},
+				PacketNumberLen: protocol.PacketNumberLen1,
+			},
+			nil,
+		)
+		initial, err := initialHeader(tc).Append(nil, protocol.Version1)
+		require.NoError(t, err)
+		initial = append(initial, initialPayload...)
+		p.data = append(p.data, initial...)
+		unpacker.EXPECT().UnpackLongHeader(gomock.Any(), gomock.Any()).Return(nil, handshake.ErrKeysNotYetAvailable)
+		wasProcessed, err := tc.conn.handleOnePacket(p, 42, activePathID)
+		require.NoError(t, err)
+		require.False(t, wasProcessed)
+		require.Equal(t, droppedInitial(tc, len(initial)), eventRecorder.Events(qlog.PacketDropped{}))
+		require.Len(t, eventRecorder.Events(qlog.PacketBuffered{}), 1)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		config *Config
+		client bool
+		from   func(*testConnection) net.Addr
+	}{
+		{
+			name:   "Initial from the address of the connection",
+			config: pinned,
+			from:   func(tc *testConnection) net.Addr { return tc.remoteAddr },
+		},
+		{
+			name:   "Initial from another address, option off",
+			config: &Config{DisablePathMTUDiscovery: true},
+			from:   func(*testConnection) net.Addr { return otherPort },
+		},
+		{
+			name:   "Initial from another address, client",
+			config: pinned,
+			client: true,
+			from:   func(*testConnection) net.Addr { return otherPort },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			var eventRecorder events.Recorder
+			unpacker := NewMockUnpacker(mockCtrl)
+			opts := []testConnectionOpt{connectionOptTracer(&eventRecorder), connectionOptUnpacker(unpacker)}
+			var conn *testConnection
+			if tc.client {
+				conn = newClientTestConnection(t, mockCtrl, tc.config, false, opts...)
+			} else {
+				conn = newServerTestConnection(t, mockCtrl, tc.config, false, opts...)
+			}
+
+			hdr := initialHeader(conn)
+			unpackedHdr := *hdr
+			unpackedHdr.PacketNumber = 1337
+			unpacker.EXPECT().UnpackLongHeader(gomock.Any(), gomock.Any()).Return(&unpackedPacket{
+				encryptionLevel: protocol.EncryptionInitial,
+				hdr:             &unpackedHdr,
+				data:            []byte{0},
+			}, nil)
+			wasProcessed, err := conn.conn.handleOnePacket(getLongHeaderPacket(t, tc.from(conn), hdr, initialPayload), 42, activePathID)
+			require.NoError(t, err)
+			require.True(t, wasProcessed)
+			require.Empty(t, eventRecorder.Events(qlog.PacketDropped{}))
+		})
+	}
+}
+
 func TestConnectionClientInvalidPackets(t *testing.T) {
 	t.Run("0-RTT", func(t *testing.T) {
 		testConnectionClientInvalidPacket(t, wire.Header{Type: protocol.PacketType0RTT, Length: 2, Version: protocol.Version1}, qlog.PacketType0RTT)

@@ -34,6 +34,7 @@ type serverOpts struct {
 	tokenGeneratorKey         TokenGeneratorKey
 	maxTokenAge               time.Duration
 	useRetry                  bool
+	acceptInitial             func(protocol.ConnectionID) bool
 	disableVersionNegotiation bool
 	acceptEarly               bool
 	newConn                   func(
@@ -80,6 +81,7 @@ func newTestServer(t *testing.T, serverOpts *serverOpts) *testServer {
 		serverOpts.tokenGeneratorKey,
 		serverOpts.maxTokenAge,
 		verifySourceAddress,
+		serverOpts.acceptInitial,
 		serverOpts.disableVersionNegotiation,
 		serverOpts.acceptEarly,
 	)
@@ -808,6 +810,158 @@ func testServerCreateConnection(t *testing.T, useRetry bool) {
 			t.Fatal("timeout")
 		}
 	}
+}
+
+func TestServerAcceptInitial(t *testing.T) {
+	destConnID := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8})
+	initialPacket := func(t *testing.T, remoteAddr net.Addr, token []byte) receivedPacket {
+		t.Helper()
+		return getLongHeaderPacketEncrypted(t,
+			remoteAddr,
+			&wire.ExtendedHeader{
+				Header: wire.Header{
+					Type:             protocol.PacketTypeInitial,
+					SrcConnectionID:  protocol.ParseConnectionID([]byte{5, 4, 3, 2, 1}),
+					DestConnectionID: destConnID,
+					Token:            token,
+					Length:           protocol.MinInitialPacketSize + protocol.ByteCount(protocol.PacketNumberLen4) + 16,
+					Version:          protocol.Version1,
+				},
+				PacketNumberLen: protocol.PacketNumberLen4,
+			},
+			make([]byte, protocol.MinInitialPacketSize),
+		)
+	}
+
+	var tokenGeneratorKey handshake.TokenProtectorKey
+	rand.Read(tokenGeneratorKey[:])
+	retryTokenForAnotherAddress, err := handshake.NewTokenGenerator(tokenGeneratorKey).NewRetryToken(
+		&net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1337},
+		protocol.ConnectionID{},
+		protocol.ConnectionID{},
+		protocol.Version1,
+	)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name  string
+		token []byte
+	}{
+		{name: "refused"},
+		{name: "refused with an invalid retry token", token: retryTokenForAnotherAddress},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asked := make(chan protocol.ConnectionID, 1)
+			var eventRecorder events.Recorder
+			server := newTestServer(t, &serverOpts{
+				eventRecorder:     &eventRecorder,
+				useRetry:          true,
+				tokenGeneratorKey: tokenGeneratorKey,
+				acceptInitial:     func(id protocol.ConnectionID) bool { asked <- id; return false },
+			})
+			recorder := newConnConstructorRecorder(&connTestHooks{})
+			server.newConn = recorder.NewConn
+
+			conn := newUDPConnLocalhost(t)
+			readChan := make(chan struct{})
+			go func() {
+				defer close(readChan)
+				conn.ReadFrom(make([]byte, 1000))
+			}()
+			packet := initialPacket(t, conn.LocalAddr(), tc.token)
+
+			server.handlePacket(packet)
+
+			select {
+			case id := <-asked:
+				require.Equal(t, destConnID, id)
+			case <-time.After(time.Second):
+				t.Fatal("timeout")
+			}
+			require.Eventually(t,
+				func() bool { return len(eventRecorder.Events(qlog.PacketDropped{})) == 1 },
+				time.Second,
+				time.Millisecond,
+			)
+			require.Equal(t,
+				[]qlogwriter.Event{
+					qlog.PacketDropped{
+						Header: qlog.PacketHeader{
+							PacketType:   qlog.PacketTypeInitial,
+							PacketNumber: protocol.InvalidPacketNumber,
+							Version:      protocol.Version1,
+						},
+						Raw:     qlog.RawInfo{Length: int(packet.Size()), PayloadLength: qlog.OmitLength},
+						Trigger: qlog.PacketDropUnknownConnectionID,
+					},
+				},
+				eventRecorder.Events(qlog.PacketDropped{}),
+			)
+			select {
+			case <-readChan:
+				t.Fatal("didn't expect to receive a packet")
+			case <-recorder.Args():
+				t.Fatal("didn't expect a new connection")
+			case <-time.After(scaleDuration(5 * time.Millisecond)):
+			}
+		})
+	}
+
+	t.Run("accepted", func(t *testing.T) {
+		asked := make(chan protocol.ConnectionID, 1)
+		server := newTestServer(t, &serverOpts{
+			acceptInitial: func(id protocol.ConnectionID) bool { asked <- id; return true },
+		})
+		recorder := newConnConstructorRecorder(&connTestHooks{})
+		server.newConn = recorder.NewConn
+
+		conn := newUDPConnLocalhost(t)
+		server.handlePacket(initialPacket(t, conn.LocalAddr(), nil))
+
+		select {
+		case id := <-asked:
+			require.Equal(t, destConnID, id)
+		case <-time.After(time.Second):
+			t.Fatal("timeout")
+		}
+		select {
+		case args := <-recorder.Args():
+			require.Equal(t, destConnID, args.origDestConnID)
+		case <-time.After(time.Second):
+			t.Fatal("timeout")
+		}
+	})
+
+	t.Run("existing connection", func(t *testing.T) {
+		asked := make(chan protocol.ConnectionID, 1)
+		server := newTestServer(t, &serverOpts{
+			acceptInitial: func(id protocol.ConnectionID) bool { asked <- id; return false },
+		})
+		recorder := newConnConstructorRecorder(&connTestHooks{})
+		server.newConn = recorder.NewConn
+		handledPackets := make(chan receivedPacket, 1)
+		require.True(t, server.tr.Add(destConnID, &wrappedConn{testHooks: &connTestHooks{
+			handlePacket: func(p receivedPacket) { handledPackets <- p },
+		}}))
+
+		conn := newUDPConnLocalhost(t)
+		packet := initialPacket(t, conn.LocalAddr(), nil)
+		server.handlePacket(packet)
+
+		select {
+		case p := <-handledPackets:
+			require.Equal(t, packet, p)
+		case <-time.After(time.Second):
+			t.Fatal("timeout")
+		}
+		select {
+		case <-asked:
+			t.Fatal("didn't expect a question about a packet of an existing connection")
+		case <-recorder.Args():
+			t.Fatal("didn't expect a new connection")
+		case <-time.After(scaleDuration(5 * time.Millisecond)):
+		}
+	})
 }
 
 func TestServerClose(t *testing.T) {

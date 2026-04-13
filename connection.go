@@ -1416,6 +1416,25 @@ func (c *Conn) handleLongHeaderPacket(
 		return false, nil
 	}
 
+	if c.perspective == protocol.PerspectiveServer && hdr.Type == protocol.PacketTypeInitial &&
+		c.config.PinHandshakeAddress && !addrsEqual(p.remoteAddr, c.conn.RemoteAddr()) {
+		if c.qlogger != nil {
+			c.qlogger.RecordEvent(qlog.PacketDropped{
+				Header: qlog.PacketHeader{
+					PacketType:       qlog.PacketTypeInitial,
+					DestConnectionID: hdr.DestConnectionID,
+					SrcConnectionID:  hdr.SrcConnectionID,
+					PacketNumber:     protocol.InvalidPacketNumber,
+				},
+				Raw:                     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
+				DatagramPayloadChecksum: datagramPayloadChecksum,
+				Trigger:                 qlog.PacketDropUnexpectedPacket,
+			})
+		}
+		c.logger.Debugf("Dropping Initial packet from %s: the handshake address of this connection is %s", p.remoteAddr, c.conn.RemoteAddr())
+		return false, nil
+	}
+
 	// After the first Initial packet, the client discards packets with a different source connection ID.
 	// The server only discards such Initial packets.
 	if c.receivedFirstPacket && hdr.SrcConnectionID != c.handshakeDestConnID &&

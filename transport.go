@@ -134,6 +134,27 @@ type Transport struct {
 	// implementation of this callback (negating its return value).
 	VerifySourceAddress func(net.Addr) bool
 
+	// AcceptInitial decides if an Initial packet that belongs to no connection may open one.
+	// It is called with the destination connection ID of that packet, before the server reads
+	// the token of the packet, sends a Retry packet or creates a connection. If it returns false,
+	// the server drops the packet: it creates no connection, and it sends neither a Retry packet
+	// nor an error to the sender.
+	// The server does not call it for a packet that it drops earlier, such as an Initial packet
+	// in a datagram shorter than 1200 bytes. A packet of a version that the server does not
+	// support is answered with a Version Negotiation packet or dropped, and does not reach the
+	// callback either.
+	// An Initial packet that carries the connection ID of an existing connection is delivered
+	// to that connection, and never reaches this callback: Config.PinHandshakeAddress sets
+	// from which address the connection accepts it. The same applies for three probe
+	// timeouts after a connection is closed with a CONNECTION_CLOSE frame: its connection IDs
+	// stay known for that time, and if the server sent the frame, it can answer a packet that
+	// carries one of them with a copy of its CONNECTION_CLOSE packet. A connection that ends by
+	// a timeout loses its connection IDs immediately.
+	// After a Retry, the destination connection ID is the one that the Retry packet set.
+	// The callback is called from a single goroutine. A slow callback delays every new connection.
+	// It has no effect for clients.
+	AcceptInitial func(destConnID ConnectionID) bool
+
 	// ConnContext is called when the server accepts a new connection. To reject a connection return
 	// a non-nil error.
 	// The context is closed when the connection is closed, or when the handshake fails for any reason.
@@ -247,6 +268,7 @@ func (t *Transport) createServer(tlsConf *tls.Config, conf *Config, allow0RTT bo
 		*t.TokenGeneratorKey,
 		maxTokenAge,
 		t.VerifySourceAddress,
+		t.AcceptInitial,
 		t.DisableVersionNegotiationPackets,
 		allow0RTT,
 	)
@@ -264,6 +286,10 @@ func (t *Transport) DialEarly(ctx context.Context, addr net.Addr, tlsConf *tls.C
 	return t.dial(ctx, addr, "", tlsConf, conf, true)
 }
 
+// host is retained to keep this fork's signature aligned with upstream; the only
+// consumer, setTLSConfigServerName below, is disabled here.
+//
+//nolint:unparam // see above
 func (t *Transport) dial(ctx context.Context, addr net.Addr, host string, tlsConf *tls.Config, conf *Config, use0RTT bool) (*Conn, error) {
 	if err := t.init(t.isSingleUse); err != nil {
 		return nil, err
@@ -310,9 +336,19 @@ func (t *Transport) doDial(
 	if config != nil && config.ChromeParrot {
 		genInitialConnID = protocol.GenerateChromeConnectionIDForInitial
 	}
-	destConnID, err := genInitialConnID()
-	if err != nil {
-		return nil, err
+	// An explicitly configured DCID wins over either generator. It is not a
+	// connection ID in the usual sense but a token the peer verifies before the
+	// handshake begins, so a generated one -- however well shaped -- is simply
+	// not the value the far end is waiting for.
+	var destConnID protocol.ConnectionID
+	if config != nil && len(config.InitialDestConnectionID) > 0 {
+		destConnID = protocol.ParseConnectionID(config.InitialDestConnectionID)
+	} else {
+		var err error
+		destConnID, err = genInitialConnID()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	t.mutex.Lock()

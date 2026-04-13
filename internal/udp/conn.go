@@ -71,7 +71,7 @@ func Wrap(pc net.PacketConn, disableGSO bool) (Conn, error) {
 	conn, ok := pc.(interface {
 		SyscallConn() (syscall.RawConn, error)
 	})
-	var supportsDF bool = true
+	supportsDF := true
 	if ok {
 		rawConn, err := conn.SyscallConn()
 		if err != nil {
